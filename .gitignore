@@ -1,0 +1,4 @@
+﻿# Gercek Wi-Fi ve parola dosyalari depoya gonderilmez
+firmware/denge_robotu/wifi_ayar.h
+firmware/denge_robotu/hotspot_ayar.h
+firmware/denge_robotu/ota_ayar.h
