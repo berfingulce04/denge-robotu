@@ -60,6 +60,27 @@ Kod robotta şu anda çalışan sürümdür. 271 saniyelik test 6 Aralık'ta bu 
 
 Wi-Fi adları ve parolalar koda yazılmaz; `wifi_ayar.h`, `hotspot_ayar.h` ve `ota_ayar.h` dosyalarından gelir. Bu dosyalar depoda yoktur; yerlerine doldurulacak `.ornek.h` şablonları vardır (bkz. [Ana sayfa](../README.md#kodu-derlemek-için)).
 
+## Telefon uygulaması için telemetri (TCP 24)
+
+Robot, telefondaki test uygulamasına **TCP 24** portundan saniyede bir (1 Hz) tek satırlık bir JSON gönderir:
+
+```json
+{"t":123456,"mod":2,"egim":-0.84,"pilV":11.42,"pilYuzde":67,"sarj":1,"mesafe":35.2,"yol":0.412}
+```
+
+| Alan | Anlamı |
+|---|---|
+| `t` | robotun açılıştan beri geçen süresi (ms) |
+| `mod` | çalışma modu (2 = DENGE) |
+| `egim` | eğim açısı (derece) |
+| `pilV`, `pilYuzde` | pil gerilimi (V) ve yaklaşık doluluk (3S: 9,0 V = %0, 12,6 V = %100) |
+| `sarj` | PC817'den şarj sinyali (1 = şarj gerilimi var) |
+| `mesafe` | HC-SR04 ön mesafe (cm, -1 = geçersiz) |
+| `yol` | enkoderlerden ölçülen yol (m), kameradan bağımsız ikinci ölçüm |
+
+- Port 23'ten (bilgisayar) bağımsızdır: telefon bağlanıp kopsa da motorlar durmaz.
+- Telefon robotu UDP 4210 (`DENGEROBOTU?`) ile ya da `dengerobotu.local` adıyla bulur.
+
 ## Kodun tamamı
 
 ```cpp

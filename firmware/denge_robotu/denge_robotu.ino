@@ -67,7 +67,7 @@ const int PIN_ENB = 26, PIN_IN3 = 32, PIN_IN4 = 33;   // sag motor  (L298N OUT3-
 const int PIN_SDA = 21, PIN_SCL = 22;
 const int PIN_ENC_L = 34, PIN_ENC_R = 35;             // LM393 catal optik (tek kanal, 20 yarik)
 const int PIN_TRIG = 19, PIN_ECHO = 18;               // HC-SR04 (ECHO 1k/2k bolucu ile)
-const int PIN_OPTO = 16;                              // PC817 cikisi (su an bagli degil)
+const int PIN_OPTO = 16;                              // PC817 cikisi: 1 = sarj gerilimi var
 const int PIN_PIL = 36;                               // VP: pil + -> 100k -> VP -> 10k -> GND (VP-GND arasi 100 nF)
 
 // ----------------------------------------------------------------- sabitler
@@ -225,7 +225,15 @@ void robotAgiAc() {
   esp_wifi_set_inactive_time(WIFI_IF_AP, 10);   // bilgisayar koparsa 10 s'de fark et (motorlar durur)
   agTur = AG_ROBOT;
 }
+// Telefon uygulamasi (RobotTest) icin telemetri: TCP 24, satir basina bir JSON, TELEMETRI_MS'de bir.
+// Port 23'ten (bilgisayar) bagimsizdir: telefon baglanip kopsa da motorlar durmaz, bilgisayar baglantisi da etkilenmez.
+const uint32_t TELEMETRI_MS = 1000;      // sartname: 1 Hz
+int telemetriYaz(char *b, int n);   // tanimi durum degiskenlerinden sonra
+
 void agGorev(void *) {
+  static WiFiServer telemSunucu(24);
+  static WiFiClient telemIst;
+  uint32_t sonTelem = 0;
   static WiFiServer sunucu(23);
   static WiFiClient istemci;
   static WiFiUDP bulucu;               // bilgisayar yayinla "DENGEROBOTU?" sorar, robot yanitlar (kablosuz adres bulma)
@@ -246,8 +254,9 @@ void agGorev(void *) {
     }
     if (!sunucuAcik) {
       sunucu.begin(); sunucu.setNoDelay(true);
-      if (MDNS.begin("dengerobotu")) MDNS.addService("telnet", "tcp", 23);
+      if (MDNS.begin("dengerobotu")) { MDNS.addService("telnet", "tcp", 23); MDNS.addService("robottelemetri", "tcp", 24); }
       bulucu.begin(4210);
+      telemSunucu.begin(); telemSunucu.setNoDelay(true);
       sunucuAcik = true;
     }
     if (agTur == AG_ROBOT && WiFi.softAPgetStationNum() == 0) {
@@ -269,6 +278,18 @@ void agGorev(void *) {
           bulucu.endPacket();
         }
       }
+    }
+    // telefon telemetrisi (port 23'teki istemci olmasa da calismali, o yuzden asagidaki 'continue'dan once)
+    {   // yeni telefon baglantisi eskisinin yerini alir (telefon yeniden baglaninca eski yari-acik soket takilmasin)
+      WiFiClient yeniT = telemSunucu.accept();
+      if (yeniT) { telemIst.stop(); telemIst = yeniT; telemIst.setNoDelay(true); sonTelem = 0; }
+    }
+    if (telemIst && telemIst.connected() && millis() - sonTelem >= TELEMETRI_MS) {
+      sonTelem = millis();
+      char tb[200];
+      int tn = telemetriYaz(tb, sizeof(tb));
+      if (tn > 0) telemIst.write((const uint8_t *)tb, tn);   // cekirdek 0: yavaslasa da denge dongusunu bekletmez
+      while (telemIst.available()) telemIst.read();   // telefondan gelen veri yok sayilir (komut yolu degil)
     }
     if (!istemci || !istemci.connected()) {
       uzBagli = false;
@@ -519,6 +540,18 @@ int logMod = 0;                // 0 kapali, 1 her adim, 2 iki adimda bir
 uint32_t logKayip = 0;
 uint16_t bekleSay = 0;
 uint32_t sonDongu = 0;
+
+// ----------------------------------------------------------------- telefon telemetrisi (TCP 24)
+int pilYuzde(float v) {                  // 3S Li-ion: 9,0 V = %0, 12,6 V = %100 (kaba, dinlenme gerilimine gore)
+  int y = (int)lroundf((v - 9.0f) / (12.6f - 9.0f) * 100.0f);
+  return y < 0 ? 0 : (y > 100 ? 100 : y);
+}
+int telemetriYaz(char *b, int n) {
+  float v = pilVolt();
+  float yolM = 0.5f * (psi[0] + psi[1]) * 0.0325f;   // teker yaricapi 3,25 cm; kameradan bagimsiz ikinci mesafe olcumu
+  return snprintf(b, n, "{\"t\":%lu,\"mod\":%d,\"egim\":%.2f,\"pilV\":%.2f,\"pilYuzde\":%d,\"sarj\":%d,\"mesafe\":%.1f,\"yol\":%.3f}\n",
+                  (unsigned long)millis(), (int)mod, th * RAD_TO_DEG, v, pilYuzde(v), digitalRead(PIN_OPTO), mesafeCm, yolM);
+}
 
 void modAyarla(uint8_t m) { mod = (Mod)m; modBas = adim; bekleSay = 0; }
 
