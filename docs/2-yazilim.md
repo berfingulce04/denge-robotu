@@ -65,7 +65,7 @@ Wi-Fi adları ve parolalar koda yazılmaz; `wifi_ayar.h`, `hotspot_ayar.h` ve `o
 Robot, telefondaki test uygulamasına **TCP 24** portundan saniyede bir (1 Hz) tek satırlık bir JSON gönderir:
 
 ```json
-{"t":123456,"mod":2,"egim":-0.84,"pilV":11.42,"pilYuzde":67,"sarj":1,"mesafe":35.2,"yol":0.412,"dock":0}
+{"t":123456,"mod":2,"egim":-0.84,"pilV":11.42,"pilYuzde":67,"sarj":1,"mesafe":35.2,"yol":0.412,"dock":0,"eld":-1}
 ```
 
 | Alan | Anlamı |
@@ -77,10 +77,35 @@ Robot, telefondaki test uygulamasına **TCP 24** portundan saniyede bir (1 Hz) t
 | `sarj` | PC817'den şarj sinyali (1 = şarj gerilimi var) |
 | `mesafe` | HC-SR04 ön mesafe (cm, -1 = geçersiz) |
 | `yol` | enkoderlerden ölçülen yol (m), kameradan bağımsız ikinci ölçüm |
+| `eld` | eldiven: -1 bağlı değil, 0 DUR, 1 İLERİ, 2 GERİ, 3 SOL, 4 SAĞ |
 | `dock` | istasyona yerleşme durumu (0 yok, 1-2 tarama, 3 yönelme, 4 yaklaşma, 5 yerleşme, 6 geri, 7 bitti, 8 hata) |
 
 - Port 23'ten (bilgisayar) bağımsızdır: telefon bağlanıp kopsa da motorlar durmaz.
 - Telefon robotu UDP 4210 (`DENGEROBOTU?`) ile ya da `dengerobotu.local` adıyla bulur.
+
+## Eldiven ile kumanda (ESP-NOW)
+
+Eldiven ([YURDAKULOGLU/cdtp-gautlet](https://github.com/YURDAKULOGLU/cdtp-gautlet)) 40 ms'de bir 11 baytlık ESP-NOW paketi yollar. Alıcı mantığı eldiven reposundaki `firmware/receiver/receiver.ino` ile aynıdır ve robot firmware'ine eklenmiştir; ayrı bir alıcı kartı gerekmez.
+
+| Komut | Robot |
+|---|---|
+| 0 DUR | hız ve dönüş referansı sıfır (denge sürer, motorlar kesilmez) |
+| 1 İLERİ / 2 GERİ | `vRef = ±V` |
+| 3 SOL / 4 SAĞ | `yawHedef` ±Ω ile döner |
+
+- Önce **DUR** gelmeden hiçbir yön kabul edilmez; eski/tekrarlanan sıra numaraları reddedilir; son geçerli paketten **300 ms** sonra robot durur ve yeniden DUR bekler.
+- Denge döngüsüne dokunulmaz; eldiven yalnız `vRef` ve `yawHedef` referanslarını verir. Eldivenden yön gelirse istasyona yerleşme iptal edilir.
+- Paket biçimi `firmware/denge_robotu/eldiven_protokol.h` (eldivenin `src/protocol.h` dosyasıyla birebir aynı).
+
+**Kurulum** (`firmware/denge_robotu/eldiven_ayar.h`):
+1. Robot açılınca seri monitörde `Robot STA MAC ...` yazar: bunu eldivenin `firmware/transmitter/config.h` içindeki `kPeerMac`'e yazın.
+2. `ELDIVEN_MAC`'i hepsi 0 bırakırsanız robot her eldiveni kabul eder ve gelen adresi yazar; sonra o adresi `ELDIVEN_MAC`'e yazıp filtreyi açın.
+3. **Kanal:** ESP-NOW robotun o anki Wi-Fi kanalında çalışır. Robotun kendi ağı (DengeRobotu) kanal 6'dadır. Telefon hotspot'una bağlıysa hotspot'un kanalı geçerlidir; robot açılışta farklıysa uyarı yazar. Eldivenin `kChannel`'ı bu kanalla aynı olmalı.
+
+| Komut | İşlev |
+|---|---|
+| `eldiven` | bağlantı durumu, son komut, paket/red sayısı, kanal, MAC |
+| `eldivenayar V W` | ileri/geri hız (rad/s) ve dönüş hızı (°/s); başlangıç 3 rad/s ve 30°/s |
 
 ## İstasyona otonom yerleşme (HC-SR04 + PC817)
 

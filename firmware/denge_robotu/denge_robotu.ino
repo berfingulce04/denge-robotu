@@ -18,6 +18,7 @@
   Pin plani: baglanti_semasi.html ile ayni.
 */
 #include <Arduino.h>
+#include <esp_now.h>             // eldiven (ESP-NOW); Arduino on-bildirimlerinden once gorunmeli
 #include <Wire.h>
 #include <Preferences.h>
 #include <math.h>
@@ -52,6 +53,8 @@ const char *resetNedeni() {   // son yeniden baslamanin nedeni (BROWNOUT = besle
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
 #include "ota_ayar.h"          // OTA_SIFRE: kablosuz yukleme parolasi (gizli tut)
+#include "eldiven_protokol.h"  // eldiven paket bicimi (cdtp-gautlet src/protocol.h ile ayni)
+#include "eldiven_ayar.h"      // eldivenin MAC adresi, kanal, hizlar
 #endif
 #if BT_KULLAN
 #include "BluetoothSerial.h"
@@ -230,6 +233,7 @@ void robotAgiAc() {
 const uint32_t TELEMETRI_MS = 1000;      // sartname: 1 Hz
 int telemetriYaz(char *b, int n);   // tanimi durum degiskenlerinden sonra
 
+void eldivenIsle();                   // ag gorevinde eldiven paketlerini isler (asagida)
 void agGorev(void *) {
   static WiFiServer telemSunucu(24);
   static WiFiClient telemIst;
@@ -241,6 +245,7 @@ void agGorev(void *) {
   bool sunucuAcik = false;
   uint32_t sonArama = 0, sonBulucu = 0;
   for (;;) {
+    eldivenIsle();
     if (!agHazir() || (agZorla && agTur != AG_ROBOT)) {
       if (uzBagli) uzBagli = false;
       istemci.stop();
@@ -544,6 +549,7 @@ uint32_t sonDongu = 0;
 
 // ----------------------------------------------------------------- telefon telemetrisi (TCP 24)
 extern volatile uint8_t dockDurum;   // istasyona yerlesme durumu (asagida)
+int eldivenTelemetri();               // -1: eldiven bagli degil, 0-4: komut (asagida)
 int pilYuzde(float v) {                  // 3S Li-ion: 9,0 V = %0, 12,6 V = %100 (kaba, dinlenme gerilimine gore)
   int y = (int)lroundf((v - 9.0f) / (12.6f - 9.0f) * 100.0f);
   return y < 0 ? 0 : (y > 100 ? 100 : y);
@@ -551,8 +557,8 @@ int pilYuzde(float v) {                  // 3S Li-ion: 9,0 V = %0, 12,6 V = %100
 int telemetriYaz(char *b, int n) {
   float v = pilVolt();
   float yolM = 0.5f * (psi[0] + psi[1]) * 0.0325f;   // teker yaricapi 3,25 cm; kameradan bagimsiz ikinci mesafe olcumu
-  return snprintf(b, n, "{\"t\":%lu,\"mod\":%d,\"egim\":%.2f,\"pilV\":%.2f,\"pilYuzde\":%d,\"sarj\":%d,\"mesafe\":%.1f,\"yol\":%.3f,\"dock\":%d}\n",
-                  (unsigned long)millis(), (int)mod, th * RAD_TO_DEG, v, pilYuzde(v), digitalRead(PIN_OPTO), mesafeCm, yolM, (int)dockDurum);
+  return snprintf(b, n, "{\"t\":%lu,\"mod\":%d,\"egim\":%.2f,\"pilV\":%.2f,\"pilYuzde\":%d,\"sarj\":%d,\"mesafe\":%.1f,\"yol\":%.3f,\"dock\":%d,\"eld\":%d}\n",
+                  (unsigned long)millis(), (int)mod, th * RAD_TO_DEG, v, pilYuzde(v), digitalRead(PIN_OPTO), mesafeCm, yolM, (int)dockDurum, eldivenTelemetri());
 }
 
 void modAyarla(uint8_t m) { mod = (Mod)m; modBas = adim; bekleSay = 0; }
@@ -685,6 +691,99 @@ bool dockAdim() {
   return false;
 }
 
+// ----------------------------------------------------------------- eldiven (ESP-NOW alici)
+// Eldiven (ESP32-C3) 40 ms'de bir 11 baytlik paket yollar: 0 DUR, 1 ILERI, 2 GERI, 3 SOL, 4 SAG.
+// Alici mantigi eldiven reposundaki firmware/receiver/receiver.ino ile aynidir:
+//  - once DUR gelmeden hicbir yon kabul edilmez (silahlanma)
+//  - eski/tekrarlanan sira numarali paketler reddedilir
+//  - son gecerli paketten 300 ms sonra DUR (baglanti koptu) ve tekrar DUR beklenir
+// Robot tarafinda DUR = sifir hiz/donus referansi; denge kontrolu her zaman calisir, motorlar kesilmez.
+// Denge dongusune dokunulmaz: eldiven sadece vRef (ileri/geri) ve yawHedef (donus) referanslarini verir.
+#if WIFI_KULLAN
+const char *eldivenAd(uint8_t k) {
+  static const char *ad[] = {"DUR", "ILERI", "GERI", "SOL", "SAG"};
+  return k <= 4 ? ad[k] : "?";
+}
+struct EldivenPaket { cdtp::CommandFrame f; uint32_t alinan; uint8_t mac[6]; };
+QueueHandle_t eldKuyruk = nullptr;
+volatile bool eldSilahli = false;       // DUR alindi, baglanti canli
+volatile uint8_t eldHareket = 0;        // son gecerli komut
+volatile uint32_t eldSonMs = 0, eldPaketSay = 0, eldRed = 0;
+uint32_t eldSonSira = 0;
+uint8_t eldSonMac[6] = {0};
+bool eldMacBos = true, eldHazir = false, eldKontrolde = false, eldMacYazildi = false;
+float eldV = ELDIVEN_V, eldW = ELDIVEN_W;
+
+void eldivenAl(const uint8_t *src, const uint8_t *data, int len) {   // Wi-Fi gorevinde calisir: kisa tut
+  if (!src || !eldKuyruk) return;
+  if (!eldMacBos && memcmp(src, ELDIVEN_MAC, 6) != 0) { eldRed++; return; }
+  EldivenPaket p;
+  if (!cdtp::decodeFrame(data, len, p.f)) { eldRed++; return; }
+  p.alinan = millis(); memcpy(p.mac, src, 6);
+  xQueueSend(eldKuyruk, &p, 0);
+}
+void eldivenCb(const esp_now_recv_info_t *info, const uint8_t *data, int len) { if (info) eldivenAl(info->src_addr, data, len); }
+
+void eldivenKur() {   // WiFi.mode(WIFI_STA)'dan sonra bir kez
+  for (int i = 0; i < 6; i++) if (ELDIVEN_MAC[i]) eldMacBos = false;
+  eldKuyruk = xQueueCreate(8, sizeof(EldivenPaket));
+  if (!eldKuyruk || esp_now_init() != ESP_OK || esp_now_register_recv_cb(eldivenCb) != ESP_OK) {
+    outf("Eldiven: ESP-NOW BASLATILAMADI\n"); return;
+  }
+  eldHazir = true;
+  outf("Eldiven: ESP-NOW hazir. Robot STA MAC %s (eldivenin config.h kPeerMac'ine bunu yazin), kanal %d bekleniyor%s\n",
+       WiFi.macAddress().c_str(), ELDIVEN_KANAL, eldMacBos ? ", MAC filtresi KAPALI (eldiven_ayar.h)" : "");
+}
+void eldivenSureDoldu(uint32_t simdi) {
+  if (eldSilahli && simdi - eldSonMs >= cdtp::kLinkTimeoutMs) {
+    eldSilahli = false; eldHareket = 0;
+    outf("eldiven: baglanti koptu (300 ms) -> DUR\n");
+  }
+}
+void eldivenIsle() {   // ag gorevinde (cekirdek 0) her turda
+  if (!eldKuyruk) return;
+  EldivenPaket p;
+  for (int i = 0; i < 8 && xQueueReceive(eldKuyruk, &p, 0) == pdTRUE; i++) {
+    if (millis() - p.alinan >= cdtp::kLinkTimeoutMs) continue;
+    eldivenSureDoldu(p.alinan);
+    if (!eldSilahli) {
+      if (p.f.command != 0) continue;   // once DUR
+      eldSilahli = true;
+      memcpy(eldSonMac, p.mac, 6);
+      outf("eldiven: DUR alindi, hazir\n");
+      if (eldMacBos && !eldMacYazildi) {
+        eldMacYazildi = true;
+        outf("eldiven: gonderen MAC {0x%02X,0x%02X,0x%02X,0x%02X,0x%02X,0x%02X} -> eldiven_ayar.h ELDIVEN_MAC'e yazin\n",
+             p.mac[0], p.mac[1], p.mac[2], p.mac[3], p.mac[4], p.mac[5]);
+      }
+    } else if (!cdtp::isNewerSequence(p.f.sequence, eldSonSira)) continue;
+    eldSonSira = p.f.sequence; eldSonMs = p.alinan; eldPaketSay++;
+    if (p.f.command != eldHareket) { eldHareket = p.f.command; outf("eldiven: %s\n", eldivenAd(eldHareket)); }
+  }
+  eldivenSureDoldu(millis());
+}
+// DENGE adiminda (cekirdek 1), dockAdim'dan once cagrilir
+void eldivenAdim() {
+  bool aktif = eldSilahli;
+  uint8_t h = aktif ? eldHareket : 0;
+  bool dockCalisiyor = dockDurum != DK_YOK && dockDurum != DK_BITTI && dockDurum != DK_HATA;
+  if (aktif && h != 0 && dockCalisiyor) { dockIptal("eldiven komutu"); dockCalisiyor = false; }
+  if (dockCalisiyor) { eldKontrolde = false; return; }   // yerlesme surerken eldiven DUR'u karismaz
+  if (aktif) {
+    eldKontrolde = true;
+    vRef = h == 1 ? eldV : (h == 2 ? -eldV : 0.0f);
+    if (h == 3 || h == 4) {
+      yawHedef += (h == 3 ? 1.0f : -1.0f) * eldW * DEG_TO_RAD * DT;          // sola +
+      yawHedef = constrain(yawHedef, yawAci - 0.5f, yawAci + 0.5f);          // robot yetisemezse hedef kacmasin (~30 derece)
+    }
+  } else if (eldKontrolde) { vRef = 0; eldKontrolde = false; }               // baglanti koptu: dur
+}
+int eldivenTelemetri() { return eldSilahli ? (int)eldHareket : -1; }
+#else
+void eldivenAdim() {}
+int eldivenTelemetri() { return -1; }
+#endif
+
 float ivmeAci() {
   return atan2f(A.fSg * acc[(int)A.fAx], A.upSg * acc[(int)A.upAx]);
 }
@@ -716,6 +815,7 @@ void yardim() {
        "pil         : pil gerilimi              pil V    : olcumu multimetredeki degere gore duzelt\n"
        "dock        : istasyona otonom yerles (DENGE'de, istasyona ~30 cm)   dock dur : iptal   dock ? : durum\n"
        "dockayar a u y s : tarama acisi (derece), uzak/yakin/son yaklasma hizi (rad/s)\n"
+       "eldiven     : eldiven baglanti durumu       eldivenayar V W : eldiven hiz (rad/s) ve donus (derece/s)\n"
        "ag          : bagli oldugu ag            ag robot|oto : kendi agina gec / bilinen aglari ara\n"
        "log 0|1|2   : seri kayit kapali / 200 Hz / 100 Hz      fabrika : varsayilanlara don\n\n");
 }
@@ -765,6 +865,21 @@ void komut(char *s) {
                          digitalRead(PIN_OPTO), yawAci * RAD_TO_DEG, yawHedef * RAD_TO_DEG, dockDeneme); return; }
     dockBaslat(); return;
   }
+#if WIFI_KULLAN
+  if (c == "eldiven") {
+    outf("eldiven: %s  komut=%s  paket=%lu  red=%lu  son paket %lu ms once  kanal robot/eldiven=%d/%d  MAC filtresi %s\n",
+         eldHazir ? (eldSilahli ? "BAGLI" : "bekleniyor (once DUR)") : "ESP-NOW YOK", eldivenAd(eldHareket),
+         (unsigned long)eldPaketSay, (unsigned long)eldRed, (unsigned long)(eldSonMs ? millis() - eldSonMs : 0),
+         WiFi.channel(), ELDIVEN_KANAL, eldMacBos ? "KAPALI" : "acik");
+    outf("        robot STA MAC %s   hiz %.1f rad/s   donus %.0f derece/s\n", WiFi.macAddress().c_str(), eldV, eldW);
+    return;
+  }
+  if (c == "eldivenayar") {   // eldivenayar <V rad/s> <W derece/s>
+    if (sayi >= 1) eldV = constrain(a[0], 0.0f, 8.0f);
+    if (sayi >= 2) eldW = constrain(a[1], 0.0f, 120.0f);
+    outf("eldiven hizlari: ileri/geri %.1f rad/s (%.1f cm/s), donus %.0f derece/s\n", eldV, eldV * 3.25f, eldW); return;
+  }
+#endif
   if (c == "dockayar") {   // dockayar <taraAci derece> <uzakHiz> <yakinHiz> <sonHiz>   (hizlar rad/s; 1 rad/s = 3.25 cm/s)
     if (sayi >= 1) DA.taraAci = constrain(a[0], 10.0f, 90.0f);
     if (sayi >= 2) DA.uzakHiz = constrain(a[1], 0.3f, 6.0f);
@@ -1061,6 +1176,7 @@ void adimCalis(uint32_t simdi) {
 
     case DENGE: {
       if (fabsf(th) > DEVRILME) { dockIptal("devrildi"); motorDur(); modAyarla(DENGE_BEKLE); outf("devrildi -> motorlar kesildi. Tekrar dik tut.\n"); break; }
+      eldivenAdim();           // eldiven komutu -> vRef / yawHedef (bagli degilse bir sey yapmaz)
       if (dockAdim()) break;   // istasyona yerlesme vRef/yawHedef'i surer; yerlesince motorlari keser
       float pL = psi[0] - psiRef[0], pR = psi[1] - psiRef[1];
       float phi = 0.5f * (pL + pR) + th;
@@ -1186,6 +1302,7 @@ void setup() {
   WiFi.setHostname("dengerobotu");
   WiFi.setSleep(false);                  // guc tasarrufu gecikmeyi artirir
   WiFi.setAutoReconnect(false);          // yeniden baglanmayi agGorev yonetir
+  eldivenKur();                          // ESP-NOW eldiven alicisi (Wi-Fi ile ayni radyo, ayni kanal)
   xTaskCreatePinnedToCore(agGorev, "ag", 8192, NULL, 1, NULL, 0);
   outf("Wi-Fi: ev agi, hotspot, yoksa robotun kendi agi denenecek\n");
 #endif
@@ -1256,7 +1373,13 @@ void loop() {
   if (uzVar && !uzVardi) outf("Bilgisayar Wi-Fi ile baglandi (calisma %.1f s, son yeniden baslama: %s)\n", millis() / 1000.0f, resetNedeni());
   uzVardi = uzVar;
   bool wfVar = agHazir();
-  if (wfVar && !wfVardi) outf("Ag hazir: '%s' (%s)  IP %s  (dengerobotu.local, port 23)\n", agAdi(), agTurAdi(), agIP().toString().c_str());
+  if (wfVar && !wfVardi) {
+    outf("Ag hazir: '%s' (%s)  IP %s  (dengerobotu.local, port 23)\n", agAdi(), agTurAdi(), agIP().toString().c_str());
+    int kanal = WiFi.channel();
+    if (kanal != ELDIVEN_KANAL)
+      outf("UYARI: robot Wi-Fi kanali %d, eldiven kanali %d -> eldiven komutlari GELMEZ. Eldivenin kChannel'ini %d yapin "
+           "ya da hotspot'u kanal %d'ye ayarlayin (robotun kendi agi her zaman kanal 6)\n", kanal, ELDIVEN_KANAL, kanal, ELDIVEN_KANAL);
+  }
   if (!wfVar && wfVardi) outf("Ag koptu, bilinen aglar araniyor...\n");
   wfVardi = wfVar;
   motorBos = mod == BOS || mod == HATA;
