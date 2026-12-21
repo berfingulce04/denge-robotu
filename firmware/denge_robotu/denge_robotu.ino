@@ -585,7 +585,14 @@ struct DockAyar {
   float sonHiz = 1.0f;       // rad/s: 6 cm'den yakin (HC-SR04 ~3 cm altini olcemez; durmayi PC817 verir)
   float maxMesafe = 60.0f;   // cm: taramada bundan uzak okumalar istasyon sayilmaz
   float yaklasSure = 15.0f;  // s: yaklasma zaman asimi
+  // hedefe kilitlenme: yaklasirken sonar istasyonun iki yanina hafifce salinir, en yakin okumanin
+  // ortasina yonu surekli duzeltir (istasyon kayarsa/robot yoldan saparsa takip eder)
+  float kilitGenlik = 8.0f;  // derece: salinim genligi (+/-)
+  float kilitPeriyot = 2.0f; // s: bir tam salinim (sol-sag-sol)
+  float kilitMinCm = 10.0f;  // cm: bundan yakinda salinim durur, huni raylar hizalar
 } DA;
+float dockKilitYaw = 0, dockKilitMin = 1e9f;
+int dockKilitN = 0, dockKilitDonem = 0, dockKayip = 0;
 float dockYaw0 = 0, dockEnIyiYaw = 0, dockEnAz = 1e9f;
 uint32_t dockBas = 0, dockAltBas = 0, dockOptoBas = 0;
 uint8_t dockDeneme = 0;
@@ -654,20 +661,43 @@ bool dockAdim() {
       // 3 derece icine girince ya da 3 s sonra (yon tutmada kalici kucuk hata olabilir) yaklasmaya gec
       if (dockDon(dockEnIyiYaw, DA.taraHiz * 1.5f) && dockSaniye(dockAltBas) > 0.5f &&
           (fabsf(yawAci - dockEnIyiYaw) < 3.0f * DEG_TO_RAD || dockSaniye(dockAltBas) > 3.0f)) {
-        dockSonMesafe = dockEnAz; dockGec(DK_YAKLAS);
+        dockSonMesafe = dockEnAz; dockKilitYaw = dockEnIyiYaw; dockKilitN = 0; dockKilitMin = 1e9f;
+        dockKilitDonem = 0; dockKayip = 0; dockGec(DK_YAKLAS);
       }
       break;
-    case DK_YAKLAS:
+    case DK_YAKLAS: {
       if (opto) { dockOptoBas = adim; dockGec(DK_YERLES); break; }
-      // gecersiz (-1) okumada son degerle devam. 10 cm'den yakinda huzme istasyonun kenarindan kayabilir:
-      // o zaman uzak okumalari yok say, son hizla PC817 temasina kadar surun (huni raylar hizalar)
-      if (yeniMesafe(d) && d > 0 && (dockSonMesafe > 10.0f || d < dockSonMesafe + 5.0f)) dockSonMesafe = d;
-      vRef = dockSonMesafe > 15.0f ? DA.uzakHiz : (dockSonMesafe > 6.0f ? DA.yakinHiz : DA.sonHiz);
-      if (dockSonMesafe > dockEnAz + 15.0f || dockSaniye(dockAltBas) > DA.yaklasSure) {
-        outf("dock: istasyon kaybedildi/zaman asimi (%.1f cm)\n", dockSonMesafe);
-        dockGec(DK_GERI);
+      float t = dockSaniye(dockAltBas);
+      bool salinim = dockSonMesafe > DA.kilitMinCm;
+      float faz = fmodf(t, DA.kilitPeriyot) / DA.kilitPeriyot;
+      // hedefe kilit: istasyon yonu + kucuk salinim (yakinda salinim yok, dumduz)
+      yawHedef = dockKilitYaw + (salinim ? DA.kilitGenlik * DEG_TO_RAD * sinf(2.0f * PI * faz) : 0.0f);
+      if (yeniMesafe(d) && d > 2.0f) {
+        if (salinim) {
+          if (dockKilitN < DOCK_N) { dockTaraYaw[dockKilitN] = yawAci; dockTaraD[dockKilitN] = d; dockKilitN++; }
+          if (d < dockKilitMin) dockKilitMin = d;
+          if (d < dockSonMesafe) dockSonMesafe = d;            // yaklasildi: hemen yavasla
+        } else if (d < dockSonMesafe + 5.0f) dockSonMesafe = d; // 10 cm'den yakin: huzme kenardan kayabilir, uzak okumayi yok say
       }
+      int donem = (int)(t / DA.kilitPeriyot);
+      if (salinim && donem != dockKilitDonem) {               // bir salinim bitti: yonu duzelt
+        dockKilitDonem = donem;
+        if (dockKilitN > 0 && dockKilitMin < dockSonMesafe + 15.0f) {
+          float top = 0; int n = 0;
+          for (int i = 0; i < dockKilitN; i++) if (dockTaraD[i] <= dockKilitMin + 2.0f) { top += dockTaraYaw[i]; n++; }
+          dockKilitYaw += 0.6f * (top / n - dockKilitYaw);   // yumusak duzeltme
+          dockSonMesafe = dockKilitMin;
+          dockKayip = 0;
+        } else if (++dockKayip >= 2) {
+          outf("dock: kilit kayboldu (2 salinimda istasyon gorulmedi)\n");
+          dockGec(DK_GERI); break;
+        }
+        dockKilitN = 0; dockKilitMin = 1e9f;
+      }
+      vRef = dockSonMesafe > 15.0f ? DA.uzakHiz : (dockSonMesafe > 6.0f ? DA.yakinHiz : DA.sonHiz);
+      if (t > DA.yaklasSure) { outf("dock: zaman asimi (%.1f cm)\n", dockSonMesafe); dockGec(DK_GERI); }
       break;
+    }
     case DK_GERI:       // ~15 cm geri (2 rad/s x 6.5 cm/rad... ~2.3 s), sonra yeniden tara
       vRef = -2.0f;
       if (dockSaniye(dockAltBas) > 2.3f) {
@@ -815,6 +845,7 @@ void yardim() {
        "pil         : pil gerilimi              pil V    : olcumu multimetredeki degere gore duzelt\n"
        "dock        : istasyona otonom yerles (DENGE'de, istasyona ~30 cm)   dock dur : iptal   dock ? : durum\n"
        "dockayar a u y s : tarama acisi (derece), uzak/yakin/son yaklasma hizi (rad/s)\n"
+       "dockkilit g p m : hedefe kilit salinimi: genlik (derece), periyot (s), duracagi mesafe (cm)\n"
        "eldiven     : eldiven baglanti durumu       eldivenayar V W : eldiven hiz (rad/s) ve donus (derece/s)\n"
        "ag          : bagli oldugu ag            ag robot|oto : kendi agina gec / bilinen aglari ara\n"
        "log 0|1|2   : seri kayit kapali / 200 Hz / 100 Hz      fabrika : varsayilanlara don\n\n");
@@ -861,8 +892,8 @@ void komut(char *s) {
   if (c == "dock") {
     String k(kelime); k.toLowerCase();
     if (k == "dur") { dockIptal("kullanici"); return; }
-    if (k == "?") { outf("dock: %s  mesafe=%.1f cm  opto=%d  yon=%.1f/%.1f derece  deneme=%d\n", dockAd(dockDurum), mesafeCm,
-                         digitalRead(PIN_OPTO), yawAci * RAD_TO_DEG, yawHedef * RAD_TO_DEG, dockDeneme); return; }
+    if (k == "?") { outf("dock: %s  mesafe=%.1f cm  istasyon=%.1f cm  opto=%d  yon=%.1f/%.1f  kilit=%.1f derece  deneme=%d\n", dockAd(dockDurum), mesafeCm,
+                         dockSonMesafe, digitalRead(PIN_OPTO), yawAci * RAD_TO_DEG, yawHedef * RAD_TO_DEG, dockKilitYaw * RAD_TO_DEG, dockDeneme); return; }
     dockBaslat(); return;
   }
 #if WIFI_KULLAN
@@ -880,6 +911,12 @@ void komut(char *s) {
     outf("eldiven hizlari: ileri/geri %.1f rad/s (%.1f cm/s), donus %.0f derece/s\n", eldV, eldV * 3.25f, eldW); return;
   }
 #endif
+  if (c == "dockkilit") {   // dockkilit <genlik derece> <periyot s> <salinimin durdugu mesafe cm>
+    if (sayi >= 1) DA.kilitGenlik = constrain(a[0], 0.0f, 25.0f);
+    if (sayi >= 2) DA.kilitPeriyot = constrain(a[1], 0.6f, 5.0f);
+    if (sayi >= 3) DA.kilitMinCm = constrain(a[2], 4.0f, 30.0f);
+    outf("dock kilit: genlik +/-%.0f derece  periyot %.1f s  salinim %.0f cm'ye kadar\n", DA.kilitGenlik, DA.kilitPeriyot, DA.kilitMinCm); return;
+  }
   if (c == "dockayar") {   // dockayar <taraAci derece> <uzakHiz> <yakinHiz> <sonHiz>   (hizlar rad/s; 1 rad/s = 3.25 cm/s)
     if (sayi >= 1) DA.taraAci = constrain(a[0], 10.0f, 90.0f);
     if (sayi >= 2) DA.uzakHiz = constrain(a[1], 0.3f, 6.0f);

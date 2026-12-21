@@ -113,7 +113,7 @@ Robot dengedeyken ve istasyonun ~30 cm yakınındayken `dock` komutuyla başlar;
 
 1. **TARA**: yerinde -60°..+60° döner, her açıda HC-SR04 mesafesini kaydeder.
 2. **YÖNEL**: en yakın cismin (istasyon) ortasına döner (sonar huzmesi geniş olduğu için en kısa okumanın +2 cm içindeki açıların ortası alınır).
-3. **YAKLAŞ**: yavaşça ilerler, mesafe azaldıkça yavaşlar, yönü jiroyla tutar. 10 cm'den yakında sonar yerine huni raylara ve temasa güvenir.
+3. **YAKLAŞ (hedefe kilit)**: yavaşça ilerler, mesafe azaldıkça yavaşlar. Giderken sonar istasyonun iki yanına hafifçe salınır (±8°, 2 s); her salınımda en kısa okumanın ortasına yönü düzeltir, böylece robot yoldan saparsa istasyonu takip eder. İki salınım boyunca istasyonu göremezse geri çekilip yeniden tarar. 10 cm'den yakında salınım durur; huni raylar ve temas hizalar.
 4. **YERLEŞ**: pedler değip PC817 şarj sinyali verince hafifçe bastırır; sinyal 1 s kesintisiz gelirse motorları keser, robot istasyona dayanır.
 5. **GERİ**: istasyonu kaybederse ya da 15 s'de ulaşamazsa ~15 cm geri çekilip yeniden tarar (en fazla 3 deneme).
 
@@ -122,6 +122,7 @@ Robot dengedeyken ve istasyonun ~30 cm yakınındayken `dock` komutuyla başlar;
 | `dock` | yerleşmeyi başlat |
 | `dock dur` / `x` | iptal |
 | `dock ?` | durum, mesafe, opto, gerçek/hedef yön |
+| `dockkilit g p m` | kilit salınımı: genlik (°), periyot (s), salınımın durduğu mesafe (cm) |
 | `dockayar a u y s` | tarama açısı (°), uzak/yakın/son yaklaşma hızı (rad/s; 1 rad/s = 3,25 cm/s) |
 
 Dönebilmek için yön tutmaya bir hedef açı (`yawHedef`) eklendi; dengeye başlarken 0'dır, normal çalışmada davranış değişmez.
